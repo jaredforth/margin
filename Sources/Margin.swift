@@ -64,6 +64,58 @@ final class TextView: NSTextView {
         ts.endEditing()
     }
 
+    // Print/PDF: render the markdown (no markers) into an offscreen view instead of printing the editor as-is.
+    // ponytail: headings, bold/italic/code/links, quotes, fenced code, bullets; no tables or nested list indents.
+    // The stock Print item sends printDocument: (window snapshot); catch it here first in the responder chain.
+    @objc func printDocument(_ sender: Any?) { printView(sender) }
+
+    override func printView(_ sender: Any?) {
+        let body = NSFont(name: "Georgia", size: 12)!, mono = NSFont(name: "Menlo", size: 11)!
+        let fm = NSFontManager.shared
+        let out = NSMutableAttributedString()
+        func add(_ line: String, font: NSFont, color: NSColor = .black, inline: Bool = true) {
+            guard inline, let a = try? AttributedString(markdown: line, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) else {
+                out.append(NSAttributedString(string: line + "\n", attributes: [.font: font, .foregroundColor: color])); return
+            }
+            for r in a.runs {
+                var f = font, i = r.inlinePresentationIntent ?? []
+                if i.contains(.code) { f = mono }
+                if i.contains(.stronglyEmphasized) { f = fm.convert(f, toHaveTrait: .boldFontMask) }
+                if i.contains(.emphasized) { f = fm.convert(f, toHaveTrait: .italicFontMask) }
+                var at: [NSAttributedString.Key: Any] = [.font: f, .foregroundColor: color]
+                if let l = r.link { at[.link] = l; at[.underlineStyle] = 1 }
+                if i.contains(.strikethrough) { at[.strikethroughStyle] = 1 }
+                out.append(NSAttributedString(string: String(a[r.range].characters), attributes: at))
+            }
+            out.append(NSAttributedString(string: "\n", attributes: [.font: font]))
+        }
+        var fenced = false
+        for var line in string.components(separatedBy: "\n") {
+            if line.hasPrefix("```") { fenced.toggle(); continue }
+            if fenced { add(line, font: mono, inline: false); continue }
+            if let m = line.range(of: "^#{1,6}[ \\t]+", options: .regularExpression) {
+                let n = line[m].filter { $0 == "#" }.count
+                add(String(line[m.upperBound...]), font: fm.convert(fm.convert(body, toSize: [18, 16, 14, 13, 12, 12][n - 1]), toHaveTrait: .boldFontMask))
+            } else if line.hasPrefix(">") {
+                add(line.drop(while: { $0 == ">" || $0 == " " }).description, font: fm.convert(body, toHaveTrait: .italicFontMask), color: .darkGray)
+            } else {
+                if let m = line.range(of: "^\\s*[-*+] ", options: .regularExpression) { line.replaceSubrange(m, with: "• ") }
+                add(line, font: body)
+            }
+        }
+        let info = NSPrintInfo.shared.copy() as! NSPrintInfo
+        info.leftMargin = 54; info.rightMargin = 54; info.topMargin = 54; info.bottomMargin = 54
+        info.isVerticallyCentered = false; info.isHorizontallyCentered = false
+        let w = info.paperSize.width - 108
+        let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: w, height: 100))
+        tv.textContainerInset = .zero
+        tv.textStorage?.setAttributedString(out)
+        tv.sizeToFit()
+        let op = NSPrintOperation(view: tv, printInfo: info)
+        op.jobTitle = window.flatMap { NSDocumentController.shared.document(for: $0)?.displayName } ?? window?.title ?? "Untitled"
+        op.runModal(for: window ?? NSApp.keyWindow!, delegate: nil, didRun: nil, contextInfo: nil)
+    }
+
     func updateInsets() {
         guard let sv = enclosingScrollView else { return }
         let inset = NSSize(width: max(48, (sv.contentSize.width - 720) / 2),
@@ -186,10 +238,24 @@ let side = (NSScreen.main?.visibleFrame.height ?? 900) * 0.9
     @AppStorage("typewriter") private var typewriter = false
     @AppStorage("collapse") private var collapse = false
 
+    init() {
+        // SwiftUI's document Print item prints a window snapshot and ignores our command; take ⌘P ourselves.
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
+            func find(_ v: NSView?) -> TextView? { v as? TextView ?? v?.subviews.lazy.compactMap(find).first }
+            guard e.modifierFlags.isDisjoint(with: [.shift, .option, .control]), e.modifierFlags.contains(.command),
+                  e.charactersIgnoringModifiers == "p", let tv = find(NSApp.keyWindow?.contentView) else { return e }
+            tv.printView(nil); return nil
+        }
+    }
+
     var body: some Scene {
         DocumentGroup(newDocument: MarkdownDoc()) { Editor(doc: $0.$document) }
             .defaultSize(width: side, height: side)
             .commands {
+                CommandGroup(replacing: .printItem) {
+                    Button("Print…") { NSApp.sendAction(#selector(NSView.printView(_:)), to: nil, from: nil) }
+                        .keyboardShortcut("p")
+                }
                 CommandGroup(after: .toolbar) {
                     Toggle("Typewriter Mode", isOn: $typewriter)
                         .keyboardShortcut("t", modifiers: [.command, .shift])
